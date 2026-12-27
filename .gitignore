@@ -1,0 +1,6 @@
+.env
+*.db
+*.db.backup-*
+static/uploads/
+__pycache__/
+.pytest_cache/

@@ -1,3 +1,45 @@
+<<<<<<< HEAD
+{% extends "base.html" %}
+
+{% block content %}
+<h1 class="page-title">Grab it before it's gone.</h1>
+<div class="filters">
+  <label>You are
+    <select id="agency"></select>
+  </label>
+  <label>Search
+    <input id="search" type="search" placeholder="Food or canteen">
+  </label>
+  <button type="button" id="nearby">Show food within 10 km</button>
+  <button type="button" id="all-area" class="alt">Show all areas</button>
+</div>
+<p id="form-msg" class="msg" hidden></p>
+<div id="order-confirm" class="ref-card" hidden aria-live="polite"></div>
+<div id="list"></div>
+<dialog id="order-dialog" aria-labelledby="order-title">
+  <form id="order-form">
+    <h3 id="order-title">Place order</h3>
+    <p id="order-summary"></p>
+    <label>Portions<input name="portions" type="number" min="1" step="1" required></label>
+    <label>Collector's name<input name="contact_name" required maxlength="80" autocomplete="name"></label>
+    <label>Contact phone<input name="contact_phone" type="tel" required maxlength="20" autocomplete="tel"></label>
+    <label>Notes (optional)<input name="notes" maxlength="300" placeholder="e.g. arriving by 8 PM"></label>
+    <label>Agency PIN<input name="pin" type="password" required autocomplete="off"></label>
+    <fieldset class="captcha"><legend>Verify you are human</legend>
+      {% if turnstile_site_key %}<div id="turnstile-box"></div>
+      {% else %}<img id="captcha-img" alt="CAPTCHA: type the characters shown in this image" width="220" height="72">
+      <button type="button" class="alt" id="captcha-new">New image</button>
+      <label>Characters in the image<input name="captcha_answer" required maxlength="8" autocomplete="off" autocapitalize="characters"></label>{% endif %}
+    </fieldset>
+    <p id="order-msg" class="msg err" role="alert" hidden></p>
+    <div class="actions"><button type="submit">Place order</button><button type="button" class="alt" id="order-close">Close</button></div>
+  </form>
+</dialog>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/agency.js') }}"></script>
+{% endblock %}
+=======
 {% extends "base.html" %}{% block content %}
 <h1 class="page-title">Grab it before it's gone.</h1>
 <div class="filters">
@@ -8,3 +50,4 @@
 <div id="list"></div>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='js/agency.js') }}"></script>{% endblock %}
+>>>>>>> origin/main

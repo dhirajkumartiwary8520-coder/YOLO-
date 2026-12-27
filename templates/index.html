@@ -1,5 +1,8 @@
 {% extends "base.html" %}
+<<<<<<< HEAD
+=======
 {% block head %}<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">{% endblock %}
+>>>>>>> origin/main
 {% block content %}
 <section class="hero">
   <h1>Last call for <span class="mark">leftovers.</span></h1>
@@ -11,6 +14,27 @@
   </div>
 </section>
 <h2>Live pickups</h2>
+<<<<<<< HEAD
+<button type="button" id="map-open" aria-expanded="false" aria-controls="map-section">Show map</button>
+<div id="map-section" hidden>
+  <div class="map-shell">
+    <div id="map" role="region" aria-label="Map of available pickups"></div>
+    <button type="button" id="map-activate" class="map-overlay" hidden><span>Click to interact with map</span></button>
+    <button type="button" id="map-done" class="map-done" hidden>Done with map</button>
+  </div>
+  <p id="map-status" class="map-status" role="status">Loading map…</p>
+  <button type="button" id="map-retry" hidden>Retry</button>
+</div>
+<h2>How it works</h2>
+<ol class="steps">
+  <li class="step"><b>01</b><div><h3>Post food</h3><p>Share surplus food, add portions, pickup location and expiry time.</p></div></li>
+  <li class="step"><b>02</b><div><h3>Claim food</h3><p>Browse available food and request the portions you need.</p></div></li>
+  <li class="step"><b>03</b><div><h3>Confirm pickup</h3><p>The collecting agency confirms the collection.</p></div></li>
+  <li class="step"><b>04</b><div><h3>Reduce waste</h3><p>Food reaches people who need it instead of going to waste.</p></div></li>
+</ol>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/map.js') }}"></script>{% endblock %}
+=======
 <div id="map" role="img" aria-label="Map of available pickups"></div>
 <h2>How it works</h2>
 <div class="step"><b>01</b><p><strong>Post.</strong> Food, portions, pickup spot, deadline.</p></div>
@@ -20,3 +44,4 @@
 {% endblock %}
 {% block scripts %}<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="{{ url_for('static', filename='js/map.js') }}"></script>{% endblock %}
+>>>>>>> origin/main
