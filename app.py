@@ -1,283 +1,579 @@
-"""FoodLoop backend: Flask + SQLite."""
+import base64
+import hashlib
+import io
 import json
-import math
 import logging
+import math
 import os
+import random
+import secrets
 import sqlite3
 import time
+import urllib.parse
 import urllib.request
 import uuid
-import secrets
-from collections import defaultdict, deque
-from datetime import datetime
-from functools import wraps
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from flask import Flask, g, jsonify, render_template, request
+from PIL import Image, ImageDraw, ImageFont
 
-
-ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_FILE = os.path.join(BASE_DIR, ".env")
 
 
 def load_env_file(path=ENV_FILE):
-    """Read KEY=VALUE lines from .env into the environment. Blank values and placeholders are ignored."""
     if not os.path.exists(path):
         return
-    with open(path, encoding="utf-8") as f:
-        for line in f:
+    with open(path, encoding="utf-8") as file:
+        for line in file:
             line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+            if line == "" or line.startswith("#") or "=" not in line:
                 continue
-            key, value = (part.strip().strip("\"'") for part in line.split("=", 1))
-            if value and not value.startswith("replace-with") and key not in os.environ:
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if value == "" or value.startswith("replace-with"):
+                continue
+            if key not in os.environ:
                 os.environ[key] = value
 
 
 def ensure_demo_secrets(path=ENV_FILE, announce=True):
-    """Local runs: create the agency PIN and admin token once, save them in .env, show them in the terminal."""
-    makers = {"FOODLOOP_AGENCY_PIN": lambda: f"{secrets.randbelow(10**6):06d}",
-              "FOODLOOP_ADMIN_TOKEN": lambda: secrets.token_urlsafe(12)}
-    created = {name: make() for name, make in makers.items() if not os.environ.get(name)}
-    if created:
-        os.environ.update(created)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("\n" + "".join(f"{k}={v}\n" for k, v in created.items()))
-    if announce and os.environ.get("WERKZEUG_RUN_MAIN") != "true":  # print once, not again after auto-reload
+    new_lines = ""
+    if not os.environ.get("FOODLOOP_AGENCY_PIN"):
+        pin = str(secrets.randbelow(1000000)).zfill(6)
+        os.environ["FOODLOOP_AGENCY_PIN"] = pin
+        new_lines += "FOODLOOP_AGENCY_PIN=" + pin + "\n"
+    if not os.environ.get("FOODLOOP_ADMIN_TOKEN"):
+        token = secrets.token_urlsafe(12)
+        os.environ["FOODLOOP_ADMIN_TOKEN"] = token
+        new_lines += "FOODLOOP_ADMIN_TOKEN=" + token + "\n"
+
+    if new_lines:
+        with open(path, "a", encoding="utf-8") as file:
+            file.write("\n" + new_lines)
+
+    if announce and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
         print("\n  FoodLoop access codes (saved in .env):")
-        print(f"    Agency PIN  : {os.environ['FOODLOOP_AGENCY_PIN']}")
-        print(f"    Admin token : {os.environ['FOODLOOP_ADMIN_TOKEN']}\n")
+        print("    Agency PIN  :", os.environ["FOODLOOP_AGENCY_PIN"])
+        print("    Admin token :", os.environ["FOODLOOP_ADMIN_TOKEN"])
+        print()
 
 
-load_env_file()  # must run before the settings below are read
+load_env_file()
 
-app = Flask(__name__)
-DB = os.environ.get("FOODLOOP_DB", os.path.join(os.path.dirname(__file__), "foodloop.db"))
-TIME_FORMAT = "%Y-%m-%dT%H:%M"
+DB = os.environ.get("FOODLOOP_DB", os.path.join(BASE_DIR, "foodloop.db"))
 RATE_PER_MINUTE = int(os.environ.get("FOODLOOP_RATE", "20"))
 HTTPS = os.environ.get("FOODLOOP_HTTPS") == "1"
-GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-app.config["GOOGLE_MAPS_API_KEY"] = GOOGLE_MAPS_API_KEY
 
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=HTTPS, MAX_CONTENT_LENGTH=6 * 1024 * 1024)
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+APP_TZ_NAME = os.environ.get("FOODLOOP_TZ", "Asia/Kolkata")
+APP_TZ = ZoneInfo(APP_TZ_NAME)
 
-try:  # optional: pip install flask-compress brotli
+TURNSTILE_SITE_KEY = os.environ.get("TURNSTILE_SITE_KEY", "")
+TURNSTILE_SECRET_KEY = os.environ.get("TURNSTILE_SECRET_KEY", "")
+TURNSTILE_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+CAPTCHA_SECONDS = 300
+CAPTCHA_LETTERS = "ACDEFGHJKMNPQRTUVWXY34679"
+MAX_PORTIONS = 100000
+
+app = Flask(__name__)
+app.config["GOOGLE_MAPS_API_KEY"] = os.environ.get("GOOGLE_MAPS_API_KEY", "")
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = HTTPS
+app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
+
+try:
     from flask_compress import Compress
     app.config["COMPRESS_ALGORITHM"] = ["br", "gzip"]
     Compress(app)
 except ImportError:
     pass
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS agencies (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, verified INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS listings (
-    id INTEGER PRIMARY KEY, food TEXT NOT NULL, quantity INTEGER NOT NULL,
-    provider TEXT, location TEXT, lat REAL, lng REAL, prepared_at TEXT, deadline TEXT NOT NULL,
-    status TEXT DEFAULT 'available', agency_id INTEGER, picked_at TEXT, image TEXT,
-    food_type TEXT DEFAULT 'vegetarian', allergens TEXT DEFAULT '', storage TEXT DEFAULT '',
-    condition_confirmed INTEGER DEFAULT 0, pickup_code TEXT);
-CREATE TABLE IF NOT EXISTS idempotency (key TEXT PRIMARY KEY, listing_id INTEGER);
-CREATE INDEX IF NOT EXISTS idx_listings_status_deadline ON listings (status, deadline);
-CREATE INDEX IF NOT EXISTS idx_listings_agency ON listings (agency_id);
-"""
-SEED_AGENCIES = [("City Community Kitchen", 1), ("Helping Hands", 1), ("New Volunteers (pending)", 0)]
-LISTING_SQL = "SELECT l.*, a.name AS agency FROM listings l LEFT JOIN agencies a ON a.id = l.agency_id"
 
-
-# ---- logging: one JSON line per API request ----
-class JsonFormatter(logging.Formatter):
-    def format(self, record):
-        return json.dumps({"time": self.formatTime(record), "level": record.levelname,
-                           "msg": record.getMessage(), **getattr(record, "fields", {})})
-
-
+logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("foodloop")
-if not log.handlers:
-    handler = logging.StreamHandler()
-    handler.setFormatter(JsonFormatter())
-    log.addHandler(handler)
 log.setLevel(logging.INFO)
-log.propagate = False
 
 
 @app.before_request
 def start_timer():
-    g.t0, g.rid = time.perf_counter(), uuid.uuid4().hex[:8]
+    g.start_time = time.perf_counter()
+    g.request_id = uuid.uuid4().hex[:8]
 
 
 @app.after_request
 def finish_request(response):
     if request.path.startswith("/api/"):
-        log.info("request", extra={"fields": {
-            "rid": g.rid, "method": request.method, "path": request.path, "status": response.status_code,
-            "ms": round((time.perf_counter() - g.t0) * 1000)}})
-    response.headers.update({"X-Request-ID": g.rid, "X-Content-Type-Options": "nosniff",
-                             "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin"})
+        ms = round((time.perf_counter() - g.start_time) * 1000)
+        log.info("%s %s %s %s %sms", g.request_id, request.method, request.path,
+                 response.status_code, ms)
+
+    response.headers["X-Request-ID"] = g.request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
     if HTTPS:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 
-# ---- database helpers ----
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agencies (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    verified INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS listings (
+    id INTEGER PRIMARY KEY,
+    food TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    provider TEXT,
+    location TEXT,
+    lat REAL,
+    lng REAL,
+    prepared_at TEXT,
+    deadline TEXT NOT NULL,
+    status TEXT DEFAULT 'available',
+    agency_id INTEGER,
+    picked_at TEXT,
+    image TEXT,
+    food_type TEXT DEFAULT 'vegetarian',
+    allergens TEXT DEFAULT '',
+    storage TEXT DEFAULT '',
+    condition_confirmed INTEGER DEFAULT 0,
+    pickup_code TEXT
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY,
+    ref_id TEXT,
+    listing_id INTEGER NOT NULL,
+    agency_id INTEGER NOT NULL,
+    portions INTEGER NOT NULL,
+    contact_name TEXT,
+    contact_phone TEXT,
+    notes TEXT DEFAULT '',
+    status TEXT DEFAULT 'placed',
+    created_at TEXT,
+    collected_at TEXT,
+    pickup_ref TEXT
+);
+CREATE TABLE IF NOT EXISTS captchas (
+    id TEXT PRIMARY KEY,
+    answer_hash TEXT NOT NULL,
+    expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS idempotency (key TEXT PRIMARY KEY, listing_id INTEGER);
+CREATE INDEX IF NOT EXISTS idx_listings_status_deadline ON listings (status, deadline);
+CREATE INDEX IF NOT EXISTS idx_listings_agency ON listings (agency_id);
+CREATE INDEX IF NOT EXISTS idx_orders_listing ON orders (listing_id);
+"""
+
+
 def connection():
     if "db" not in g:
-        g.db = sqlite3.connect(DB, timeout=5)  # do not wait forever for a lock
+        g.db = sqlite3.connect(DB, timeout=5)
         g.db.row_factory = sqlite3.Row
     return g.db
 
 
 @app.teardown_appcontext
-def close_connection(_):
+def close_connection(error):
     db = g.pop("db", None)
-    if db:
+    if db is not None:
         db.close()
 
 
-def select(sql, args=()):
-    return [dict(row) for row in connection().execute(sql, args).fetchall()]
+def select(sql, values=()):
+    rows = connection().execute(sql, values).fetchall()
+    result = []
+    for row in rows:
+        result.append(dict(row))
+    return result
 
 
-def execute(sql, args=()):
-    cursor = connection().execute(sql, args)
+def execute(sql, values=()):
+    cursor = connection().execute(sql, values)
     connection().commit()
     return cursor
 
 
+def new_ref(prefix):
+    return prefix + "-" + secrets.token_hex(4).upper()
+
+
+def set_ref(db, table, column, prefix, row_id):
+    for attempt in range(10):
+        ref = new_ref(prefix)
+        try:
+            db.execute(f"UPDATE {table} SET {column} = ? WHERE id = ?", (ref, row_id))
+            return ref
+        except sqlite3.IntegrityError:
+            pass
+    raise RuntimeError("Could not create a unique reference ID.")
+
+
+def get_columns(db, table):
+    columns = []
+    for row in db.execute(f"PRAGMA table_info({table})"):
+        columns.append(row[1])
+    return columns
+
+
+def backup_old_database():
+    if not os.path.exists(DB):
+        return
+    db = sqlite3.connect(DB)
+    columns = get_columns(db, "listings")
+    if columns and "remaining" not in columns:
+        backup_name = DB + ".backup-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = sqlite3.connect(backup_name)
+        db.backup(backup)
+        backup.close()
+    db.close()
+
+
+def add_new_columns(db):
+    new_columns = {
+        "image": "TEXT",
+        "food_type": "TEXT DEFAULT 'vegetarian'",
+        "allergens": "TEXT DEFAULT ''",
+        "storage": "TEXT DEFAULT ''",
+        "condition_confirmed": "INTEGER DEFAULT 0",
+        "pickup_code": "TEXT",
+        "ref_id": "TEXT",
+        "remaining": "INTEGER",
+    }
+    existing = get_columns(db, "listings")
+    for name, column_type in new_columns.items():
+        if name not in existing:
+            db.execute(f"ALTER TABLE listings ADD COLUMN {name} {column_type}")
+
+    if "ref_id" not in get_columns(db, "agencies"):
+        db.execute("ALTER TABLE agencies ADD COLUMN ref_id TEXT")
+
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_listings_ref_id ON listings (ref_id)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_ref_id ON orders (ref_id)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_pickup_ref ON orders (pickup_ref)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_agencies_ref_id ON agencies (ref_id)")
+
+
+def update_old_records(db):
+    for column in ["deadline", "prepared_at", "picked_at"]:
+        sql = f"SELECT id, {column} FROM listings WHERE {column} != '' AND {column} NOT LIKE '%Z'"
+        for row_id, value in db.execute(sql).fetchall():
+            try:
+                db.execute(f"UPDATE listings SET {column} = ? WHERE id = ?", (to_utc(value), row_id))
+            except ValueError:
+                log.warning("Could not read the time of listing %s", row_id)
+
+    old_claims = db.execute("""SELECT id, agency_id, quantity, status, picked_at FROM listings
+        WHERE remaining IS NULL AND status IN ('accepted', 'picked_up')
+        AND agency_id IS NOT NULL""").fetchall()
+    for listing_id, agency_id, quantity, status, picked_at in old_claims:
+        order_status = "placed"
+        if status == "picked_up":
+            order_status = "collected"
+        cursor = db.execute("""INSERT INTO orders
+            (listing_id, agency_id, portions, status, created_at, collected_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (listing_id, agency_id, quantity, order_status, now(), picked_at))
+        if order_status == "collected":
+            set_ref(db, "orders", "pickup_ref", "PICK", cursor.lastrowid)
+
+    db.execute("""UPDATE listings SET remaining = 0
+        WHERE remaining IS NULL AND status IN ('accepted', 'picked_up')""")
+    db.execute("UPDATE listings SET remaining = quantity WHERE remaining IS NULL")
+
+    for table, prefix in [("listings", "FOOD"), ("orders", "ORD"), ("agencies", "AGY")]:
+        for row in db.execute(f"SELECT id FROM {table} WHERE ref_id IS NULL").fetchall():
+            set_ref(db, table, "ref_id", prefix, row[0])
+
+
 def init_db():
-    with sqlite3.connect(DB) as db:
+    backup_old_database()
+    db = sqlite3.connect(DB, timeout=10)
+    try:
         db.executescript(SCHEMA)
-        # Safe, additive migration for databases created by earlier FoodLoop versions.
-        columns = {row[1] for row in db.execute("PRAGMA table_info(listings)")}
-        migrations = {
-            "image": "TEXT",
-            "food_type": "TEXT DEFAULT 'vegetarian'",
-            "allergens": "TEXT DEFAULT ''",
-            "storage": "TEXT DEFAULT ''",
-            "condition_confirmed": "INTEGER DEFAULT 0",
-            "pickup_code": "TEXT",
-        }
-        for column, definition in migrations.items():
-            if column not in columns:
-                db.execute(f"ALTER TABLE listings ADD COLUMN {column} {definition}")
-        if not db.execute("SELECT 1 FROM agencies").fetchone():
-            db.executemany("INSERT INTO agencies (name, verified) VALUES (?, ?)", SEED_AGENCIES)
+        db.execute("BEGIN IMMEDIATE")
+        add_new_columns(db)
+
+        if db.execute("SELECT 1 FROM agencies").fetchone() is None:
+            db.execute("INSERT INTO agencies (name, verified) VALUES ('City Community Kitchen', 1)")
+            db.execute("INSERT INTO agencies (name, verified) VALUES ('Helping Hands', 1)")
+            db.execute("INSERT INTO agencies (name, verified) VALUES ('New Volunteers (pending)', 0)")
+
+        update_old_records(db)
+        db.commit()
+    finally:
+        db.close()
 
 
-# ---- small utilities ----
 def now():
-    return datetime.now().strftime(TIME_FORMAT)
+    return datetime.now(timezone.utc).strftime(TIME_FORMAT)
 
 
-def fail(message, code=400):
+def to_utc(value):
+    moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=APP_TZ)
+    return moment.astimezone(timezone.utc).strftime(TIME_FORMAT)
+
+
+def error_response(message, code=400):
     return jsonify(error=message), code
 
 
-def payload():
-    return (request.get_json(silent=True) or {}) if request.is_json else request.form
+def get_form_data():
+    if request.is_json:
+        return request.get_json(silent=True) or {}
+    return request.form
 
 
-def int_arg(name, default, low, high):
+def get_number(name, default, lowest, highest):
     try:
-        value = int(request.args.get(name, default))
+        number = int(request.args.get(name, default))
     except ValueError:
-        value = default
-    return max(low, min(high, value))
+        number = default
+    return max(lowest, min(highest, number))
 
 
-_hits = defaultdict(deque)
+request_times = {}
 
 
-def rate_limited(fn):
-    """Simple per-IP limit. Works for one server process; use Redis when you run several."""
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        hits, t = _hits[(fn.__name__, request.remote_addr)], time.time()
-        while hits and t - hits[0] > 60:
-            hits.popleft()
-        if len(hits) >= RATE_PER_MINUTE:
-            return fail("Too many requests. Please wait a minute.", 429)
-        hits.append(t)
-        return fn(*args, **kwargs)
-    return wrapper
+def too_many_requests(action):
+    key = (action, request.remote_addr)
+    current_time = time.time()
+
+    recent = []
+    for t in request_times.get(key, []):
+        if current_time - t < 60:
+            recent.append(t)
+    request_times[key] = recent
+
+    if len(recent) >= RATE_PER_MINUTE:
+        return True
+    recent.append(current_time)
+    return False
 
 
-def expire_missed():
-    """Listings past their deadline leave availability automatically."""
-    execute("UPDATE listings SET status = 'expired' WHERE status = 'available' AND deadline < ?", (now(),))
+def rate_limit_error():
+    return error_response("Too many requests. Please wait a minute.", 429)
 
 
-
-def require_shared_secret(env_name, header_name):
-    """Small hackathon-demo gate. Use proper per-user accounts before public deployment."""
-    expected = os.environ.get(env_name, "")
+def check_secret(env_name, header_name):
     if app.config.get("TESTING"):
         return None
-    if not expected:
-        return fail(f"Server setup required: configure {env_name} before using this action.", 503)
-    supplied = request.headers.get(header_name, "")
-    if not secrets.compare_digest(supplied, expected):
-        return fail("You are not authorized to perform this action.", 401)
+    expected = os.environ.get(env_name, "")
+    if expected == "":
+        return error_response(f"Server setup required: configure {env_name} before using this action.", 503)
+    given = request.headers.get(header_name, "")
+    if not secrets.compare_digest(given, expected):
+        return error_response("You are not authorized to perform this action.", 401)
     return None
 
 
-def validate_listing(data):
-    """Return (clean_values, None) or (None, error_message)."""
+def check_agency_pin():
+    return check_secret("FOODLOOP_AGENCY_PIN", "X-Agency-Pin")
+
+
+def check_admin_token():
+    return check_secret("FOODLOOP_ADMIN_TOKEN", "X-Admin-Token")
+
+
+def expire_old_listings():
+    execute("UPDATE listings SET status = 'expired' WHERE status = 'available' AND deadline <= ?",
+            (now(),))
+
+
+def update_listing_status(db, listing_id):
+    listing = db.execute("SELECT remaining, deadline FROM listings WHERE id = ?",
+                         (listing_id,)).fetchone()
+    waiting = db.execute("SELECT 1 FROM orders WHERE listing_id = ? AND status = 'placed'",
+                         (listing_id,)).fetchone()
+
+    if listing["remaining"] > 0:
+        if listing["deadline"] > now():
+            status = "available"
+        else:
+            status = "expired"
+    elif waiting:
+        status = "accepted"
+    else:
+        status = "picked_up"
+
+    db.execute("UPDATE listings SET status = ? WHERE id = ?", (status, listing_id))
+
+
+def add_orders_to_listings(listings):
+    for listing in listings:
+        listing.pop("pickup_code", None)
+        listing["orders"] = select("""SELECT orders.id, orders.ref_id, orders.agency_id,
+            agencies.name AS agency, orders.portions, orders.status, orders.pickup_ref
+            FROM orders LEFT JOIN agencies ON agencies.id = orders.agency_id
+            WHERE orders.listing_id = ? AND orders.status != 'cancelled'
+            ORDER BY orders.id""", (listing["id"],))
+    return listings
+
+
+def use_turnstile():
+    return TURNSTILE_SITE_KEY != "" and TURNSTILE_SECRET_KEY != ""
+
+
+def new_captcha_text():
+    text = ""
+    for i in range(5):
+        text += secrets.choice(CAPTCHA_LETTERS)
+    return text
+
+
+def hash_answer(captcha_id, answer):
+    value = captcha_id + ":" + answer.strip().upper()
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def make_captcha_image(text):
+    image = Image.new("RGB", (220, 72), "#F7F6EF")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=40)
+
+    x = 8
+    for letter in text:
+        letter_image = Image.new("RGBA", (48, 60), (0, 0, 0, 0))
+        ImageDraw.Draw(letter_image).text((8, 6), letter, font=font, fill="#20242B")
+        letter_image = letter_image.rotate(random.uniform(-25, 25), resample=Image.BICUBIC)
+        image.paste(letter_image, (x, random.randint(2, 12)), letter_image)
+        x += 41
+
+    for i in range(5):
+        start = (random.randint(0, 220), random.randint(0, 72))
+        end = (random.randint(0, 220), random.randint(0, 72))
+        draw.line([start, end], fill="#174D38", width=1)
+    for i in range(250):
+        draw.point((random.randint(0, 219), random.randint(0, 71)), fill="#174D38")
+
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def check_turnstile(data):
+    token = str(data.get("captcha_token", ""))
+    if token == "" or len(token) > 2048:
+        return error_response("Complete the CAPTCHA before placing the order.")
+
+    body = urllib.parse.urlencode({
+        "secret": TURNSTILE_SECRET_KEY,
+        "response": token,
+        "remoteip": request.remote_addr or "",
+    }).encode()
     try:
-        quantity = int(data.get("quantity", 0))
-        datetime.fromisoformat(data["deadline"])
-        lat, lng = float(data.get("lat") or 0), float(data.get("lng") or 0)
-    except (KeyError, TypeError, ValueError):
-        return None, "Enter a valid portion count and deadline."
-    if quantity < 1 or not data.get("food"):
-        return None, "Food name and at least 1 portion are required."
-    if data["deadline"] < now():
-        return None, "The pickup deadline is already past."
-    if not data.get("prepared_at"):
-        return None, "Preparation date and time are required."
-    if data.get("food_type") not in {"vegetarian", "non_vegetarian", "vegan", "other"}:
-        return None, "Choose a valid food type."
-    if str(data.get("condition_confirmed", "")).lower() not in {"1", "true", "yes", "on"}:
-        return None, "Confirm that the food is safe, fresh and handled hygienically."
-    return (data["food"], quantity, data.get("provider"), data.get("location"),
-            lat, lng, data.get("prepared_at"), data["deadline"], data.get("food_type"),
-            data.get("allergens", "")[:300], data.get("storage", "")[:300]), None
+        with urllib.request.urlopen(TURNSTILE_URL, body, timeout=6) as response:
+            result = json.load(response)
+    except Exception:
+        return error_response("CAPTCHA service is unreachable. Please try again shortly.", 503)
+
+    if result.get("success") is not True:
+        return error_response("CAPTCHA check failed or expired. Please complete the new one.")
+    return None
 
 
-# ---- AI helper: key stays on the server, with a tiny circuit breaker ----
-ai_state = {"fails": 0, "open_until": 0.0}
+def check_image_captcha(data):
+    captcha_id = str(data.get("captcha_id", ""))
+    answer = str(data.get("captcha_answer", ""))
+    if captcha_id == "" or answer.strip() == "":
+        return error_response("Complete the CAPTCHA before placing the order.")
+
+    wrong = "CAPTCHA check failed or expired. Please complete the new one."
+    rows = select("SELECT answer_hash, expires FROM captchas WHERE id = ?", (captcha_id,))
+
+    deleted = execute("DELETE FROM captchas WHERE id = ?", (captcha_id,)).rowcount
+    if deleted == 0:
+        return error_response(wrong)
+    if rows[0]["expires"] < time.time():
+        return error_response(wrong)
+    if rows[0]["answer_hash"] != hash_answer(captcha_id, answer):
+        return error_response(wrong)
+    return None
+
+
+def check_captcha(data):
+    if use_turnstile():
+        return check_turnstile(data)
+    return check_image_captcha(data)
+
+
+ai_failures = 0
+ai_paused_until = 0
 
 
 def ask_ai(question):
-    """Return the AI answer, or None so the caller can use the local FAQ bot."""
-    key, model = os.environ.get("GEMINI_API_KEY"), os.environ.get("GEMINI_MODEL")
-    if not key or not model or time.time() < ai_state["open_until"]:
+    global ai_failures, ai_paused_until
+    key = os.environ.get("GEMINI_API_KEY")
+    model = os.environ.get("GEMINI_MODEL")
+    if not key or not model or time.time() < ai_paused_until:
         return None
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = {"system_instruction": {"parts": [{"text": "You are FoodLoop's help bot. Answer in two short "
-                                                      "sentences about posting food, accepting pickups and deadlines."}]},
-            "contents": [{"parts": [{"text": question}]}]}
-    request_ = urllib.request.Request(url, json.dumps(body).encode(),
-                                      {"Content-Type": "application/json", "x-goog-api-key": key})
+    prompt = ("You are FoodLoop's help bot. Answer in two short sentences about "
+              "posting food, ordering pickups and deadlines.")
+    body = {
+        "system_instruction": {"parts": [{"text": prompt}]},
+        "contents": [{"parts": [{"text": question}]}],
+    }
+    headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+    ai_request = urllib.request.Request(url, json.dumps(body).encode(), headers)
+
     try:
-        with urllib.request.urlopen(request_, timeout=5) as response:
+        with urllib.request.urlopen(ai_request, timeout=5) as response:
             data = json.load(response)
-        ai_state["fails"] = 0
+        ai_failures = 0
         return data["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception:  # network error, timeout, bad JSON: any failure means "use the fallback"
-        ai_state["fails"] += 1
-        if ai_state["fails"] >= 5:  # 5 failures in a row: stop calling for 30 seconds
-            ai_state.update(fails=0, open_until=time.time() + 30)
+    except Exception:
+        ai_failures += 1
+        if ai_failures >= 5:
+            ai_failures = 0
+            ai_paused_until = time.time() + 30
         return None
 
 
-# ---- pages ----
-for path, template in {"/": "index.html", "/provide": "provide.html", "/agency": "agency.html", "/admin": "admin.html"}.items():
-    app.add_url_rule(path, template, lambda t=template: render_template(t))
+@app.context_processor
+def page_settings():
+    site_key = ""
+    if use_turnstile():
+        site_key = TURNSTILE_SITE_KEY
+    return {
+        "app_tz": APP_TZ_NAME,
+        "tz_label": datetime.now(APP_TZ).tzname(),
+        "turnstile_site_key": site_key,
+    }
 
 
-# ---- API ----
+@app.route("/")
+def home_page():
+    return render_template("index.html")
+
+
+@app.route("/provide")
+def provide_page():
+    return render_template("provide.html")
+
+
+@app.route("/agency")
+def agency_page():
+    return render_template("agency.html")
+
+
+@app.route("/admin")
+def admin_page():
+    return render_template("admin.html")
+
+
 @app.get("/healthz")
-def healthz():
-    connection().execute("SELECT 1")  # proves the database answers too
+def health_check():
+    connection().execute("SELECT 1")
     return jsonify(ok=True)
 
 
@@ -286,158 +582,343 @@ def list_agencies():
     return jsonify(select("SELECT * FROM agencies"))
 
 
-@app.post("/api/agencies/<int:agency_id>/verify")  # guarded by the configured admin demo token
+@app.post("/api/agencies/<int:agency_id>/verify")
 def verify_agency(agency_id):
-    denied = require_shared_secret("FOODLOOP_ADMIN_TOKEN", "X-Admin-Token")
-    if denied: return denied
+    error = check_admin_token()
+    if error:
+        return error
     execute("UPDATE agencies SET verified = 1 WHERE id = ?", (agency_id,))
     return jsonify(ok=True)
 
 
+def distance_km(lat1, lng1, lat2, lng2):
+    a1 = math.radians(lat1)
+    a2 = math.radians(lat2)
+    dlat = a2 - a1
+    dlng = math.radians(lng2 - lng1)
+    h = math.sin(dlat / 2) ** 2 + math.cos(a1) * math.cos(a2) * math.sin(dlng / 2) ** 2
+    return 6371 * 2 * math.asin(math.sqrt(h))
+
+
 @app.get("/api/listings")
 def list_listings():
-    expire_missed()
-    status, q = request.args.get("status"), request.args.get("q", "").strip()
-    limit, offset = int_arg("limit", 20, 1, 100), int_arg("offset", 0, 0, 10**6)
-    conditions, args = [], []
+    expire_old_listings()
+    status = request.args.get("status")
+    search = request.args.get("q", "").strip()
+    limit = get_number("limit", 20, 1, 100)
+    offset = get_number("offset", 0, 0, 1000000)
+
+    sql = "SELECT * FROM listings WHERE 1 = 1"
+    values = []
     if status:
-        conditions.append("l.status = ?")
-        args.append(status)
-    if q:
-        conditions.append("(l.food LIKE ? OR l.provider LIKE ?)")
-        args += [f"%{q}%", f"%{q}%"]
-    where = " WHERE " + " AND ".join(conditions) if conditions else ""
-    # Nearby discovery: distance filtering is applied only when the browser shares coordinates.
-    near_lat, near_lng = request.args.get("lat"), request.args.get("lng")
-    radius = min(100.0, max(0.1, float(request.args.get("radius_km", 10) or 10)))
-    if near_lat is not None and near_lng is not None:
+        sql += " AND status = ?"
+        values.append(status)
+    if search:
+        sql += " AND (food LIKE ? OR provider LIKE ?)"
+        values.append("%" + search + "%")
+        values.append("%" + search + "%")
+    sql += " ORDER BY deadline"
+    rows = select(sql, values)
+
+    lat = request.args.get("lat")
+    lng = request.args.get("lng")
+    if lat is not None and lng is not None:
         try:
-            near_lat, near_lng = float(near_lat), float(near_lng)
-            candidates = select(f"{LISTING_SQL}{where} ORDER BY l.deadline", args)
-            def km(row):
-                if row["lat"] is None or row["lng"] is None or not row["lat"] or not row["lng"]:
-                    return float("inf")
-                a1, a2 = math.radians(near_lat), math.radians(row["lat"])
-                da, dl = a2-a1, math.radians(row["lng"]-near_lng)
-                h = math.sin(da/2)**2 + math.cos(a1)*math.cos(a2)*math.sin(dl/2)**2
-                return 6371 * 2 * math.asin(math.sqrt(h))
-            candidates = [r for r in candidates if km(r) <= radius]
-            rows = candidates[offset:offset+limit+1]
-        except (TypeError, ValueError):
-            return fail("Invalid location coordinates.")
-    else:
-        rows = select(f"{LISTING_SQL}{where} ORDER BY l.deadline LIMIT ? OFFSET ?", (*args, limit + 1, offset))
-    # Never expose the one-time handover code in public discovery results.
-    for row in rows:
-        row.pop("pickup_code", None)
-    return jsonify(items=rows[:limit], next=offset + limit if len(rows) > limit else None)
+            lat = float(lat)
+            lng = float(lng)
+        except ValueError:
+            return error_response("Invalid location coordinates.")
+        try:
+            radius = float(request.args.get("radius_km", 10))
+        except ValueError:
+            radius = 10
+        radius = min(100, max(0.1, radius))
+
+        nearby = []
+        for row in rows:
+            if row["lat"] and row["lng"]:
+                if distance_km(lat, lng, row["lat"], row["lng"]) <= radius:
+                    nearby.append(row)
+        rows = nearby
+
+    next_offset = None
+    if len(rows) > offset + limit:
+        next_offset = offset + limit
+    page = rows[offset:offset + limit]
+    return jsonify(items=add_orders_to_listings(page), next=next_offset, server_now=now())
+
+
+def check_listing_form(data):
+    try:
+        quantity = int(data.get("quantity", 0))
+        deadline = to_utc(data["deadline"])
+        prepared_at = None
+        if data.get("prepared_at"):
+            prepared_at = to_utc(data["prepared_at"])
+        lat = float(data.get("lat") or 0)
+        lng = float(data.get("lng") or 0)
+    except (KeyError, TypeError, ValueError):
+        return None, "Enter a valid portion count and deadline."
+
+    if quantity < 1 or not data.get("food"):
+        return None, "Food name and at least 1 portion are required."
+    if quantity > MAX_PORTIONS:
+        return None, f"Portions cannot be more than {MAX_PORTIONS}."
+    if deadline <= now():
+        return None, "The pickup deadline is already past."
+    if prepared_at is None:
+        return None, "Preparation date and time are required."
+    if data.get("food_type") not in ["vegetarian", "non_vegetarian", "vegan", "other"]:
+        return None, "Choose a valid food type."
+    confirmed = str(data.get("condition_confirmed", "")).lower()
+    if confirmed not in ["1", "true", "yes", "on"]:
+        return None, "Confirm that the food is safe, fresh and handled hygienically."
+
+    values = {
+        "food": data["food"],
+        "quantity": quantity,
+        "provider": data.get("provider"),
+        "location": data.get("location"),
+        "lat": lat,
+        "lng": lng,
+        "prepared_at": prepared_at,
+        "deadline": deadline,
+        "food_type": data.get("food_type"),
+        "allergens": data.get("allergens", "")[:300],
+        "storage": data.get("storage", "")[:300],
+    }
+    return values, None
+
+
+def save_photo(photo):
+    extensions = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+    if photo.mimetype not in extensions:
+        return None, "Upload a JPG, PNG or WebP image."
+
+    photo.stream.seek(0, os.SEEK_END)
+    size = photo.stream.tell()
+    photo.stream.seek(0)
+    if size > 5 * 1024 * 1024:
+        return None, "Photo must be 5 MB or smaller."
+
+    upload_folder = os.path.join(app.static_folder, "uploads")
+    os.makedirs(upload_folder, exist_ok=True)
+    filename = uuid.uuid4().hex + extensions[photo.mimetype]
+    photo.save(os.path.join(upload_folder, filename))
+    return "uploads/" + filename, None
 
 
 @app.post("/api/listings")
-@rate_limited
 def create_listing():
+    if too_many_requests("create_listing"):
+        return rate_limit_error()
+
     key = request.headers.get("Idempotency-Key")
-    if key:  # same key twice (double click, retry) returns the first result instead of a duplicate
-        seen = select("SELECT listing_id FROM idempotency WHERE key = ?", (key,))
-        if seen:
-            return jsonify(id=seen[0]["listing_id"]), 200
-    values, error = validate_listing(payload())
-    if error:
-        return fail(error)
+    if key:
+        old = select("""SELECT listings.id, listings.ref_id FROM idempotency
+            JOIN listings ON listings.id = idempotency.listing_id
+            WHERE idempotency.key = ?""", (key,))
+        if old:
+            return jsonify(old[0]), 200
+
+    values, message = check_listing_form(get_form_data())
+    if message:
+        return error_response(message)
+
     image_path = None
     photo = request.files.get("photo")
     if photo and photo.filename:
-        if photo.mimetype not in {"image/jpeg", "image/png", "image/webp"}:
-            return fail("Upload a JPG, PNG or WebP image.")
-        photo.stream.seek(0, os.SEEK_END)
-        size = photo.stream.tell()
-        photo.stream.seek(0)
-        if size > 5 * 1024 * 1024:
-            return fail("Photo must be 5 MB or smaller.")
-        upload_dir = os.path.join(app.static_folder, "uploads")
-        os.makedirs(upload_dir, exist_ok=True)
-        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[photo.mimetype]
-        filename = uuid.uuid4().hex + ext
-        photo.save(os.path.join(upload_dir, filename))
-        image_path = "uploads/" + filename
-    pickup_code = f"{secrets.randbelow(900000) + 100000}"
-    cursor = execute("""INSERT INTO listings
-        (food, quantity, provider, location, lat, lng, prepared_at, deadline, image,
-         food_type, allergens, storage, condition_confirmed, pickup_code)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?)""", (*values[:8], image_path, *values[8:], pickup_code))
+        image_path, message = save_photo(photo)
+        if message:
+            return error_response(message)
+    values["image"] = image_path
+    values["remaining"] = values["quantity"]
+
+    db = connection()
+    cursor = db.execute("""INSERT INTO listings
+        (food, quantity, provider, location, lat, lng, prepared_at, deadline,
+         food_type, allergens, storage, image, remaining, condition_confirmed)
+        VALUES (:food, :quantity, :provider, :location, :lat, :lng, :prepared_at, :deadline,
+                :food_type, :allergens, :storage, :image, :remaining, 1)""", values)
+    listing_id = cursor.lastrowid
+    ref_id = set_ref(db, "listings", "ref_id", "FOOD", listing_id)
     if key:
-        execute("INSERT INTO idempotency (key, listing_id) VALUES (?, ?)", (key, cursor.lastrowid))
-    return jsonify(id=cursor.lastrowid, pickup_code=pickup_code,
-                   message="Save this one-time pickup code and share it with the collecting agency."), 201
+        db.execute("INSERT INTO idempotency (key, listing_id) VALUES (?, ?)", (key, listing_id))
+    db.commit()
+    return jsonify(id=listing_id, ref_id=ref_id), 201
 
 
-@app.post("/api/listings/<int:listing_id>/accept")
-def accept_listing(listing_id):
-    denied = require_shared_secret("FOODLOOP_AGENCY_PIN", "X-Agency-Pin")
-    if denied: return denied
-    expire_missed()
-    agency = select("SELECT * FROM agencies WHERE id = ?", (payload().get("agency_id"),))
-    if not agency or not agency[0]["verified"]:
-        return fail("Only verified agencies can accept pickups.", 403)
-    cursor = execute("UPDATE listings SET status = 'accepted', agency_id = ? WHERE id = ? AND status = 'available'",
-                     (agency[0]["id"], listing_id))
-    return jsonify(ok=True) if cursor.rowcount else fail("This listing is no longer available.", 409)
+@app.get("/api/captcha")
+def get_captcha():
+    if too_many_requests("captcha"):
+        return rate_limit_error()
+    if use_turnstile():
+        return error_response("This server uses Cloudflare Turnstile.", 404)
+
+    captcha_id = secrets.token_urlsafe(16)
+    text = new_captcha_text()
+    execute("DELETE FROM captchas WHERE expires < ?", (time.time(),))
+    execute("INSERT INTO captchas VALUES (?, ?, ?)",
+            (captcha_id, hash_answer(captcha_id, text), time.time() + CAPTCHA_SECONDS))
+
+    response = jsonify(id=captcha_id, image=make_captcha_image(text))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
-@app.post("/api/listings/<int:listing_id>/pickup")
-def confirm_pickup(listing_id):
-    denied = require_shared_secret("FOODLOOP_AGENCY_PIN", "X-Agency-Pin")
-    if denied: return denied
-    code = str(payload().get("pickup_code", ""))
-    if not code:
-        return fail("Enter the one-time pickup code provided by the food provider.", 400)
-    cursor = execute("""UPDATE listings SET status = 'picked_up', picked_at = ?
-                        WHERE id = ? AND status = 'accepted' AND agency_id = ? AND pickup_code = ?""",
-                     (datetime.now().isoformat(), listing_id, payload().get("agency_id"), code))
-    return jsonify(ok=True) if cursor.rowcount else fail("Only the accepting agency can confirm pickup.", 409)
+@app.post("/api/listings/<int:listing_id>/orders")
+def place_order(listing_id):
+    if too_many_requests("order"):
+        return rate_limit_error()
+    error = check_agency_pin()
+    if error:
+        return error
+    expire_old_listings()
+    data = get_form_data()
+
+    agencies = select("SELECT * FROM agencies WHERE id = ?", (data.get("agency_id"),))
+    if not agencies or not agencies[0]["verified"]:
+        return error_response("Only verified agencies can order food.", 403)
+    agency = agencies[0]
+
+    try:
+        portions = int(str(data.get("portions", "")))
+    except ValueError:
+        return error_response("Enter a whole number of portions.")
+    if portions < 1 or portions > MAX_PORTIONS:
+        return error_response("Order at least 1 portion.")
+
+    name = str(data.get("contact_name", "")).strip()[:80]
+    if name == "":
+        return error_response("Enter the name of the person collecting.")
+
+    phone = str(data.get("contact_phone", "")).strip()[:20]
+    digits = 0
+    for character in phone:
+        if character not in "0123456789+-() ":
+            return error_response("Enter a valid contact phone number.")
+        if character.isdigit():
+            digits += 1
+    if digits < 7 or digits > 15:
+        return error_response("Enter a valid contact phone number.")
+    notes = str(data.get("notes", "")).strip()[:300]
+
+    listings = select("SELECT * FROM listings WHERE id = ?", (listing_id,))
+    if not listings:
+        return error_response("Listing not found.", 404)
+    listing = listings[0]
+    if listing["deadline"] <= now():
+        return error_response("EXPIRED - This food listing is no longer available.", 410)
+
+    error = check_captcha(data)
+    if error:
+        return error
+
+    db = connection()
+    cursor = db.execute("""UPDATE listings SET remaining = remaining - ?
+        WHERE id = ? AND status = 'available' AND remaining >= ? AND deadline > ?""",
+        (portions, listing_id, portions, now()))
+    if cursor.rowcount == 0:
+        db.rollback()
+        latest = select("SELECT remaining, status FROM listings WHERE id = ?", (listing_id,))[0]
+        if latest["status"] == "available":
+            return error_response(f"Only {latest['remaining']} portions are left.", 409)
+        return error_response("This listing is no longer available.", 409)
+
+    cursor = db.execute("""INSERT INTO orders
+        (listing_id, agency_id, portions, contact_name, contact_phone, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (listing_id, agency["id"], portions, name, phone, notes, now()))
+    order_id = cursor.lastrowid
+    ref_id = set_ref(db, "orders", "ref_id", "ORD", order_id)
+    update_listing_status(db, listing_id)
+    db.commit()
+
+    return jsonify(id=order_id, ref_id=ref_id, listing_ref=listing["ref_id"], food=listing["food"],
+                   portions=portions, agency=agency["name"], agency_ref=agency["ref_id"]), 201
 
 
-@app.post("/api/listings/<int:listing_id>/cancel")
-def cancel_acceptance(listing_id):
-    denied = require_shared_secret("FOODLOOP_AGENCY_PIN", "X-Agency-Pin")
-    if denied: return denied
-    agency_id = payload().get("agency_id")
-    cursor = execute("""UPDATE listings SET status='available', agency_id=NULL
-                        WHERE id=? AND status='accepted' AND agency_id=?""",
-                     (listing_id, agency_id))
-    return jsonify(ok=True) if cursor.rowcount else fail("Only the accepting agency can cancel this claim.", 409)
+@app.post("/api/orders/<int:order_id>/pickup")
+def confirm_pickup(order_id):
+    error = check_agency_pin()
+    if error:
+        return error
+
+    db = connection()
+    agency_id = get_form_data().get("agency_id")
+    cursor = db.execute("""UPDATE orders SET status = 'collected', collected_at = ?
+        WHERE id = ? AND status = 'placed' AND agency_id = ?""", (now(), order_id, agency_id))
+    if cursor.rowcount == 0:
+        db.rollback()
+        return error_response("Only the ordering agency can confirm this pickup, once.", 409)
+
+    pickup_ref = set_ref(db, "orders", "pickup_ref", "PICK", order_id)
+    order = select("SELECT listing_id FROM orders WHERE id = ?", (order_id,))[0]
+    update_listing_status(db, order["listing_id"])
+    db.commit()
+    return jsonify(ok=True, pickup_ref=pickup_ref)
+
+
+@app.post("/api/orders/<int:order_id>/cancel")
+def cancel_order(order_id):
+    error = check_agency_pin()
+    if error:
+        return error
+
+    db = connection()
+    agency_id = get_form_data().get("agency_id")
+    cursor = db.execute("""UPDATE orders SET status = 'cancelled'
+        WHERE id = ? AND status = 'placed' AND agency_id = ?""", (order_id, agency_id))
+    if cursor.rowcount == 0:
+        db.rollback()
+        return error_response("Only the ordering agency can cancel this order.", 409)
+
+    order = select("SELECT listing_id, portions FROM orders WHERE id = ?", (order_id,))[0]
+    db.execute("UPDATE listings SET remaining = remaining + ? WHERE id = ?",
+               (order["portions"], order["listing_id"]))
+    update_listing_status(db, order["listing_id"])
+    db.commit()
+    return jsonify(ok=True)
+
+
+def count(sql):
+    return select(sql)[0]["total"]
 
 
 @app.get("/api/admin/report")
 def admin_report():
-    denied = require_shared_secret("FOODLOOP_ADMIN_TOKEN", "X-Admin-Token")
-    if denied: return denied
-    expire_missed()
-    totals = select("""SELECT COUNT(*) AS total,
-        COALESCE(SUM(CASE WHEN status='picked_up' THEN quantity ELSE 0 END),0) AS portions_rescued,
-        SUM(CASE WHEN status='available' THEN 1 ELSE 0 END) AS available,
-        SUM(CASE WHEN status='accepted' THEN 1 ELSE 0 END) AS accepted,
-        SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END) AS expired,
-        COALESCE(SUM(CASE WHEN status='accepted' THEN quantity ELSE 0 END),0) AS portions_pending,
-        COALESCE(SUM(CASE WHEN status='expired' THEN quantity ELSE 0 END),0) AS portions_expired
-        FROM listings""")[0]
-    recent = select(f"{LISTING_SQL} ORDER BY l.id DESC LIMIT 10")
-    return jsonify(totals=totals, recent=recent)
+    error = check_admin_token()
+    if error:
+        return error
+    expire_old_listings()
+
+    totals = {
+        "total": count("SELECT COUNT(*) AS total FROM listings"),
+        "available": count("SELECT COUNT(*) AS total FROM listings WHERE status = 'available'"),
+        "accepted": count("SELECT COUNT(*) AS total FROM listings WHERE status = 'accepted'"),
+        "expired": count("SELECT COUNT(*) AS total FROM listings WHERE status = 'expired'"),
+        "portions_rescued": count("SELECT COALESCE(SUM(portions), 0) AS total FROM orders WHERE status = 'collected'"),
+        "portions_pending": count("SELECT COALESCE(SUM(portions), 0) AS total FROM orders WHERE status = 'placed'"),
+        "portions_expired": count("SELECT COALESCE(SUM(remaining), 0) AS total FROM listings WHERE status = 'expired'"),
+    }
+    recent = select("SELECT * FROM listings ORDER BY id DESC LIMIT 10")
+    return jsonify(totals=totals, recent=add_orders_to_listings(recent))
 
 
 @app.get("/api/stats")
 def stats():
-    expire_missed()
-    return jsonify(select("""
-        SELECT COALESCE(SUM(CASE WHEN status = 'picked_up' THEN quantity END), 0) AS rescued,
-               COUNT(CASE WHEN status = 'available' THEN 1 END) AS open
-        FROM listings""")[0])  # "rescued" counts only confirmed pickups
+    expire_old_listings()
+    rescued = count("SELECT COALESCE(SUM(portions), 0) AS total FROM orders WHERE status = 'collected'")
+    open_listings = count("SELECT COUNT(*) AS total FROM listings WHERE status = 'available'")
+    return jsonify(rescued=rescued, open=open_listings)
 
 
 @app.post("/api/chat")
-@rate_limited
 def chat():
-    answer = ask_ai(payload().get("q", "")[:300])
+    if too_many_requests("chat"):
+        return rate_limit_error()
+    question = get_form_data().get("q", "")[:300]
+    answer = ask_ai(question)
     return jsonify(a=answer, fallback=answer is None)
 
 

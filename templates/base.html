@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-theme="light"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FoodLoop | Last call for leftovers</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23174D38'/><circle cx='16' cy='16' r='8' fill='none' stroke='%238BCF58' stroke-width='4'/></svg>">
+<script>try { if (localStorage.getItem('foodloop-theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch (_) {}</script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Archivo:wght@400;600&family=Space+Mono:wght@400;700&display=swap">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+{% block head %}{% endblock %}</head><body>
+<div class="ticker" aria-hidden="true"><div id="ticker"></div></div>
+<div class="foodloops-quote" role="status"><span class="quote-label">Aaj ka FoodLoops thought ✨</span><span id="foodloops-quote">Khana bachao, khushiyan baanto! 🍲♻️</span></div>
+<header class="top"><a class="logo" href="/">Food<em>Loop</em> &#8635;</a>
+<nav aria-label="Main">
+{% for href, label in [('/provide', 'Post food'), ('/agency', 'For agencies'), ('/admin', 'Reports')] %}<a href="{{ href }}"{% if request.path == href %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+</nav>
+<button type="button" id="theme-toggle" class="theme-toggle" role="switch" aria-checked="false" aria-label="Dark mode">
+<span class="sun" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></svg></span>
+<span class="moon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.500 4 8 8 0 1 0 20 14.500Z"/></svg></span>
+<span class="knob" aria-hidden="true"></span></button></header>
+<main>{% block content %}{% endblock %}</main>
+<footer>Surplus rescued only when pickup is confirmed.</footer>
+<button type="button" id="chat-btn" aria-expanded="false">Need help?</button>
+<section id="chat" aria-label="FoodLoop help"><div id="chat-log" aria-live="polite"></div>
+<form id="chat-form"><input id="chat-in" placeholder="How do I post food?" aria-label="Question"><button>Ask</button></form></section>
+<script>window.FOODLOOP = {{ {'mapsKey': config.GOOGLE_MAPS_API_KEY, 'tz': app_tz, 'tzLabel': tz_label, 'turnstileSiteKey': turnstile_site_key}|tojson }};</script>
+<script src="{{ url_for('static', filename='js/foodloops-content.js') }}"></script>
+<script src="{{ url_for('static', filename='js/listings.js') }}"></script>
+<script src="{{ url_for('static', filename='js/chatbot.js') }}"></script>
+{% block scripts %}{% endblock %}</body></html>

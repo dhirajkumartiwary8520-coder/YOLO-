@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+
+{% block content %}
+<h1 class="page-title">Got leftovers?</h1>
+<div class="split">
+  <form id="food-form" class="panel">
+    <label>Food
+      <input name="food" required placeholder="Veg biryani">
+    </label>
+    <label>Portions
+      <input name="quantity" type="number" min="1" max="100000" required>
+    </label>
+    <label>Canteen
+      <input name="provider" required>
+    </label>
+    <label>Pickup address
+      <input name="location" required placeholder="Street, area, city">
+    </label>
+    <label>Prepared at ({{ tz_label }})
+      <input name="prepared_at" type="datetime-local" required>
+    </label>
+    <label>Expires / pickup before ({{ tz_label }})
+      <input name="deadline" type="datetime-local" required>
+    </label>
+    <label>Food category
+      <select name="food_type" required>
+        <option value="vegetarian">Vegetarian</option>
+        <option value="non_vegetarian">Non-vegetarian</option>
+        <option value="vegan">Vegan</option>
+        <option value="other">Other</option>
+      </select>
+    </label>
+    <label>Known allergens
+      <input name="allergens" placeholder="e.g. peanuts, milk, gluten (or None known)">
+    </label>
+    <label>Storage instructions
+      <input name="storage" placeholder="e.g. Keep refrigerated; collect within 2 hours">
+    </label>
+    <label class="safety-check">
+      <input type="checkbox" name="condition_confirmed" value="1" required>
+      I confirm this food is safe, fresh, untouched and handled hygienically.
+    </label>
+    <label>Food photo (camera or gallery)
+      <input name="photo" type="file" accept="image/*" capture="environment" id="food-photo">
+    </label>
+    <img id="photo-preview" class="photo-preview" alt="Selected food preview" hidden>
+
+    <input type="hidden" name="lat">
+    <input type="hidden" name="lng">
+    <button type="button" class="alt" id="geo">Use my location</button>
+    <button>Post it</button>
+
+    <p id="form-msg" class="msg" hidden></p>
+    <div id="listing-ref-card" class="ref-card" hidden aria-live="polite"></div>
+  </form>
+
+  <section>
+    <h2 class="flush">Recent listings</h2>
+    <div id="list"></div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/provider.js') }}"></script>
+{% endblock %}

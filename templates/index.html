@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>Last call for <span class="mark">leftovers.</span></h1>
+  <p>Canteens post what didn't sell. Verified rescue agencies collect it before the shutters come down.</p>
+  <div class="cta"><a class="btn" href="/provide">I have surplus</a><a class="btn dark" href="/agency">I collect food</a></div>
+  <div class="stats">
+    <div class="stat"><b id="st-rescued">0</b><span>portions rescued</span></div>
+    <div class="stat"><b id="st-open">0</b><span>up for grabs now</span></div>
+  </div>
+</section>
+<h2>Live pickups</h2>
+<button type="button" id="map-open" aria-expanded="false" aria-controls="map-section">Show map</button>
+<div id="map-section" hidden>
+  <div class="map-shell">
+    <div id="map" role="region" aria-label="Map of available pickups"></div>
+    <button type="button" id="map-activate" class="map-overlay" hidden><span>Click to interact with map</span></button>
+    <button type="button" id="map-done" class="map-done" hidden>Done with map</button>
+  </div>
+  <p id="map-status" class="map-status" role="status">Loading map…</p>
+  <button type="button" id="map-retry" hidden>Retry</button>
+</div>
+<h2>How it works</h2>
+<ol class="steps">
+  <li class="step"><b>01</b><div><h3>Post food</h3><p>Share surplus food, add portions, pickup location and expiry time.</p></div></li>
+  <li class="step"><b>02</b><div><h3>Claim food</h3><p>Browse available food and request the portions you need.</p></div></li>
+  <li class="step"><b>03</b><div><h3>Confirm pickup</h3><p>The collecting agency confirms the collection.</p></div></li>
+  <li class="step"><b>04</b><div><h3>Reduce waste</h3><p>Food reaches people who need it instead of going to waste.</p></div></li>
+</ol>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/map.js') }}"></script>{% endblock %}
