@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% block content %}
+<h1 class="page-title">Grab it before it's gone.</h1>
+<div class="filters">
+  <label>You are<select id="agency"></select></label>
+  <label>Search<input id="search" type="search" placeholder="Food or canteen"></label><button type="button" id="nearby">Show food within 10 km</button><button type="button" id="all-area" class="dark">Show all areas</button>
+</div>
+<p id="form-msg" class="msg" hidden style="margin-bottom:1.5rem"></p>
+<div id="list"></div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/agency.js') }}"></script>{% endblock %}
