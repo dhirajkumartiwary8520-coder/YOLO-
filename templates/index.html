@@ -1,4 +1,8 @@
 {% extends "base.html" %}
+<<<<<<< HEAD
+=======
+{% block head %}<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">{% endblock %}
+>>>>>>> origin/main
 {% block content %}
 <section class="hero">
   <h1>Last call for <span class="mark">leftovers.</span></h1>
@@ -10,6 +14,7 @@
   </div>
 </section>
 <h2>Live pickups</h2>
+<<<<<<< HEAD
 <button type="button" id="map-open" aria-expanded="false" aria-controls="map-section">Show map</button>
 <div id="map-section" hidden>
   <div class="map-shell">
@@ -29,3 +34,14 @@
 </ol>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='js/map.js') }}"></script>{% endblock %}
+=======
+<div id="map" role="img" aria-label="Map of available pickups"></div>
+<h2>How it works</h2>
+<div class="step"><b>01</b><p><strong>Post.</strong> Food, portions, pickup spot, deadline.</p></div>
+<div class="step"><b>02</b><p><strong>Claim.</strong> A verified agency accepts it.</p></div>
+<div class="step"><b>03</b><p><strong>Collect.</strong> The agency confirms pickup and the portions count.</p></div>
+<div class="step"><b>04</b><p><strong>Expire.</strong> Miss the deadline and the listing disappears.</p></div>
+{% endblock %}
+{% block scripts %}<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="{{ url_for('static', filename='js/map.js') }}"></script>{% endblock %}
+>>>>>>> origin/main

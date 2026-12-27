@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 {% extends "base.html" %}
 
 {% block content %}
@@ -21,3 +22,11 @@
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/admin.js') }}"></script>
 {% endblock %}
+=======
+{% extends "base.html" %}{% block content %}
+<h1 class="page-title">FoodLoop reports</h1>
+<p class="admin-note">Live demo metrics. Only confirmed pickups count as rescued portions; expired portions are shown separately.</p>
+<div id="report-cards" class="report-grid"><div class="skel"></div><div class="skel"></div></div>
+<h2>Rescue impact</h2><p class="impact-note">Food is counted as rescued only after the collecting agency confirms handover with the provider's one-time pickup code.</p><h2>Recent listings</h2><div id="report-list"></div>
+{% endblock %}{% block scripts %}<script src="{{ url_for('static', filename='js/admin.js') }}"></script>{% endblock %}
+>>>>>>> origin/main

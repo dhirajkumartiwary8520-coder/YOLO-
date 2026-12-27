@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import io
 import json
 import os
@@ -7,6 +8,12 @@ import tempfile
 
 import pytest
 
+=======
+"""Integration tests. Run: pytest"""
+import os
+import tempfile
+
+>>>>>>> origin/main
 FUTURE = "2999-01-01T10:00"
 
 
@@ -16,6 +23,7 @@ def post(c, food="Rice", deadline=FUTURE, headers=None):
         "allergens": "None known", "storage": "Keep covered", "condition_confirmed": True}, headers=headers)
 
 
+<<<<<<< HEAD
 def solve(c, monkeypatch, text="AB3CD"):
     import app as appmod
     monkeypatch.setattr(appmod, "new_captcha_text", lambda: text)
@@ -40,10 +48,15 @@ def sql(query, args=()):
         rows = db.execute(query, args).fetchall()
     db.close()
     return rows
+=======
+def accept(c, lid, agency):
+    return c.post(f"/api/listings/{lid}/accept", json={"agency_id": agency})
+>>>>>>> origin/main
 
 
 def test_full_flow_and_honest_stats(client):
     created = post(client).get_json()
+<<<<<<< HEAD
     lid = created["id"]
     assert re.fullmatch(r"FOOD-[0-9A-F]{8}", created["ref_id"]) and "pickup_code" not in created
     placed = order(client, lid, portions=4).get_json()
@@ -55,6 +68,15 @@ def test_full_flow_and_honest_stats(client):
     assert re.fullmatch(r"PICK-[0-9A-F]{8}", done.get_json()["pickup_ref"])
     assert client.get("/api/stats").get_json()["rescued"] == 4
     assert client.post(f"/api/orders/{placed['id']}/pickup", json={"agency_id": 1}).status_code == 409
+=======
+    lid, code = created["id"], created["pickup_code"]
+    assert accept(client, lid, 1).status_code == 200
+    assert client.get("/api/stats").get_json()["rescued"] == 0
+    public_item = client.get("/api/listings").get_json()["items"][0]
+    assert "pickup_code" not in public_item
+    assert client.post(f"/api/listings/{lid}/pickup", json={"agency_id": 1, "pickup_code": code}).status_code == 200
+    assert client.get("/api/stats").get_json()["rescued"] == 10
+>>>>>>> origin/main
 
 
 def test_past_deadline_rejected(client):
@@ -62,6 +84,7 @@ def test_past_deadline_rejected(client):
 
 
 def test_unverified_agency_blocked(client):
+<<<<<<< HEAD
     assert order(client, post(client).get_json()["id"], agency=3).status_code == 403
 
 
@@ -177,6 +200,22 @@ def test_pages_and_static_files_load(client):
         assert "/static/style.css" in assets
         for asset in assets:
             assert client.get(asset).status_code == 200, asset
+=======
+    assert accept(client, post(client).get_json()["id"], 3).status_code == 403
+
+
+def test_double_accept_blocked(client):
+    lid = post(client).get_json()["id"]
+    assert accept(client, lid, 1).status_code == 200
+    assert accept(client, lid, 2).status_code == 409
+
+
+def test_wrong_agency_cannot_confirm_pickup(client):
+    created = post(client).get_json()
+    lid, code = created["id"], created["pickup_code"]
+    accept(client, lid, 1)
+    assert client.post(f"/api/listings/{lid}/pickup", json={"agency_id": 2, "pickup_code": code}).status_code == 409
+>>>>>>> origin/main
 
 
 def test_pagination(client):
@@ -226,12 +265,25 @@ def test_food_safety_confirmation_required(client):
     assert 'safe' in response.get_json()['error'].lower()
 
 
+<<<<<<< HEAD
 def test_agency_pin_is_enforced_outside_test_mode(client, monkeypatch):
     client.application.config["TESTING"] = False
     monkeypatch.setenv("FOODLOOP_AGENCY_PIN", "246810")
     lid = post(client).get_json()["id"]
     assert order(client, lid).status_code == 401
     assert order(client, lid, headers={"X-Agency-Pin": "246810"}).status_code == 201
+=======
+def test_agency_pin_is_enforced_outside_test_mode(client):
+    client.application.config["TESTING"] = False  # real mode: the PIN gate is active
+    os.environ["FOODLOOP_AGENCY_PIN"] = "246810"
+    try:
+        lid = post(client).get_json()["id"]
+        assert accept(client, lid, 1).status_code == 401
+        ok = client.post(f"/api/listings/{lid}/accept", json={"agency_id": 1}, headers={"X-Agency-Pin": "246810"})
+        assert ok.status_code == 200
+    finally:
+        os.environ.pop("FOODLOOP_AGENCY_PIN", None)
+>>>>>>> origin/main
 
 
 def test_env_file_is_loaded_and_placeholders_ignored(client):
