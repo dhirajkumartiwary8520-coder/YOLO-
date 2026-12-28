@@ -41,10 +41,6 @@ def load_env_file(path=ENV_FILE):
 
 def ensure_demo_secrets(path=ENV_FILE, announce=True):
     new_lines = ""
-    if not os.environ.get("FOODLOOP_AGENCY_PIN"):
-        pin = str(secrets.randbelow(1000000)).zfill(6)
-        os.environ["FOODLOOP_AGENCY_PIN"] = pin
-        new_lines += "FOODLOOP_AGENCY_PIN=" + pin + "\n"
     if not os.environ.get("FOODLOOP_ADMIN_TOKEN"):
         token = secrets.token_urlsafe(12)
         os.environ["FOODLOOP_ADMIN_TOKEN"] = token
@@ -56,7 +52,6 @@ def ensure_demo_secrets(path=ENV_FILE, announce=True):
 
     if announce and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
         print("\n  FoodLoop access codes (saved in .env):")
-        print("    Agency PIN  :", os.environ["FOODLOOP_AGENCY_PIN"])
         print("    Admin token :", os.environ["FOODLOOP_ADMIN_TOKEN"])
         print()
 
@@ -373,10 +368,6 @@ def check_secret(env_name, header_name):
     if not secrets.compare_digest(given, expected):
         return error_response("You are not authorized to perform this action.", 401)
     return None
-
-
-def check_agency_pin():
-    return check_secret("FOODLOOP_AGENCY_PIN", "X-Agency-Pin")
 
 
 def check_admin_token():
@@ -770,9 +761,6 @@ def get_captcha():
 def place_order(listing_id):
     if too_many_requests("order"):
         return rate_limit_error()
-    error = check_agency_pin()
-    if error:
-        return error
     expire_old_listings()
     data = get_form_data()
 
@@ -840,9 +828,6 @@ def place_order(listing_id):
 
 @app.post("/api/orders/<int:order_id>/pickup")
 def confirm_pickup(order_id):
-    error = check_agency_pin()
-    if error:
-        return error
 
     db = connection()
     agency_id = get_form_data().get("agency_id")
@@ -861,9 +846,6 @@ def confirm_pickup(order_id):
 
 @app.post("/api/orders/<int:order_id>/cancel")
 def cancel_order(order_id):
-    error = check_agency_pin()
-    if error:
-        return error
 
     db = connection()
     agency_id = get_form_data().get("agency_id")
